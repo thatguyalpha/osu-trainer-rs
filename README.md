@@ -1,17 +1,24 @@
-# osu-trainer
-A program that allows you to modify the difficulty of a beatmap **very quickly and easily**.
+# osu-trainer-rs
 
-![](osu-trainer/images/gui.png)
+Fast, single-binary Rust rewrite of [FunOrange/osu-trainer](https://github.com/FunOrange/osu-trainer) for modifying osu! beatmap difficulty and speed — no external `.exe`/`.dll` runtime dependencies.
 
-# Download
-https://github.com/FunOrange/osu-trainer/releases/latest
+![](assets/gui.png)
 
-### Additional Notes
-+ Maps can be created without alt tabbing if you make good use of the profiles and hotkeys
-+ Search "osutrainer" in osu! to find all your generated maps
-+ If you use this application a lot, you can end up using a lot of disk space. (333 mp3s * 3MB/mp3 = 1GB). To free up this space, delete the generated maps in osu, then click the Clean Up button in osu trainer.
+## Build
 
-Special thanks to [Craftplacer](https://github.com/Craftplacer) for making the UI really nice and pretty
+```sh
+cargo build --release
+```
+
+Outputs a standalone executable at `target/release/osu-trainer.exe`.
+
+## Notes
+
+- Use profiles and hotkeys to create maps without alt-tabbing.
+- Search `osutrainer` in osu! to find generated maps.
+- Generated MP3s add up (~2–3 MB each); delete unused maps in osu!, then use **More! → Delete Unused MP3s**.
+
+Special thanks to [Craftplacer](https://github.com/Craftplacer) for the original UI design.
 
 ## Licenses
 This project uses the following projects:
