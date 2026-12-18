@@ -1,0 +1,21 @@
+# Rust build outputs
+/target/
+
+# Local scratch & screenshots
+/.wip/
+
+# Runtime / generated user files
+/osu-trainer-settings.json
+/userprofiles.txt
+/modified_mp3_list.txt
+*.osz
+*.tmp
+*.log
+
+# IDE / OS
+/.vs/
+/.vscode/
+/.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

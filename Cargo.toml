@@ -1,0 +1,41 @@
+[package]
+name = "osu-trainer"
+version = "1.8.0"
+edition = "2024"
+description = "Beatmap difficulty controls for osu! (high-performance Rust rewrite)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "links"] }
+egui = "0.38.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "ico"] }
+rosu-pp = "4.0.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "flac", "pcm", "opt-simd", "id3v1", "id3v2"] }
+mp3lame-encoder = "0.3.0"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+crossbeam-channel = "0.5.17"
+parking_lot = "0.13.0"
+rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
