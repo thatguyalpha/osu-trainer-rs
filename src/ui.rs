@@ -29,7 +29,7 @@ const IMG_APP_ICON: &[u8] = include_bytes!("../assets/oof.ico");
 const WIN_WIDTH: f32 = 427.0;
 const WIN_HEIGHT_NOT_READY: f32 = 493.0;
 const WIN_HEIGHT_READY: f32 = 531.0;
-const EXTRAS_HEIGHT: f32 = 102.0;
+const EXTRAS_HEIGHT: f32 = 132.0;
 
 #[derive(Clone)]
 struct Triangle {
@@ -1152,6 +1152,20 @@ impl OsuTrainerApp {
             ready,
         ) {
             self.editor.toggle_high_quality_mp3s();
+        }
+
+        let is_mania = ready && self.editor.get_mode() == Some(GameMode::Mania);
+        let mut nln = self.editor.no_lns;
+        if osu_checkbox(
+            ui,
+            ui.scope_id().with("no_lns"),
+            Rect::from_min_size(pos2(outer.left() + 2.0, outer.top() + 99.0), vec2(124.0, 24.0)),
+            "No LNs",
+            &mut nln,
+            true,
+            is_mania,
+        ) {
+            self.editor.toggle_no_lns();
         }
 
         // Right-side flat buttons: Edit Hotkeys, Delete Unused MP3s, Check for updates

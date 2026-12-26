@@ -4,6 +4,10 @@ Fast, single-binary Rust rewrite of [FunOrange/osu-trainer](https://github.com/F
 
 ![](assets/gui.png)
 
+## Added Features
+
+- **Remove LNs** — Change all Long Notes in a Mania map to normal Notes.
+
 ## Build
 
 ```sh

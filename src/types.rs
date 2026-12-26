@@ -164,6 +164,7 @@ impl HotkeyVk {
 pub struct AppSettings {
     pub songs_folder: String,
     pub no_spinners: bool,
+    pub no_lns: bool,
     pub change_pitch: bool,
     pub high_ar_od_message_shown: bool,
     pub do_not_check_for_updates: bool,
@@ -191,6 +192,7 @@ impl Default for AppSettings {
         Self {
             songs_folder: String::new(),
             no_spinners: false,
+            no_lns: false,
             change_pitch: false,
             high_ar_od_message_shown: false,
             do_not_check_for_updates: false,

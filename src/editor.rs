@@ -63,6 +63,7 @@ pub struct BeatmapEditor {
 
     pub force_hardrock_circlesize: bool,
     pub no_spinners: bool,
+    pub no_lns: bool,
     pub change_pitch: bool,
     pub high_quality_mp3s: bool,
 
@@ -104,6 +105,7 @@ impl BeatmapEditor {
 
         let change_pitch = settings.change_pitch;
         let no_spinners = settings.no_spinners;
+        let no_lns = settings.no_lns;
         let high_quality_mp3s = settings.high_quality_mp3s;
         let user_profiles = config::load_profiles(&base_dir);
 
@@ -192,6 +194,7 @@ impl BeatmapEditor {
             bpm_rate,
             force_hardrock_circlesize: false,
             no_spinners,
+            no_lns,
             change_pitch,
             high_quality_mp3s,
             user_profiles,
@@ -226,6 +229,7 @@ impl BeatmapEditor {
 
         self.settings.change_pitch = self.change_pitch;
         self.settings.no_spinners = self.no_spinners;
+        self.settings.no_lns = self.no_lns;
         self.settings.high_quality_mp3s = self.high_quality_mp3s;
 
         let _ = config::save_settings(&self.base_dir, &self.settings);
@@ -241,7 +245,13 @@ impl BeatmapEditor {
         let Some(ref map) = self.new_beatmap else {
             return;
         };
-        let bytes = map.to_osu_string().into_bytes();
+        let bytes = if self.no_lns && map.mode() == GameMode::Mania && map.has_long_notes() {
+            let mut preview = map.clone();
+            preview.remove_long_notes();
+            preview.to_osu_string().into_bytes()
+        } else {
+            map.to_osu_string().into_bytes()
+        };
         let seq = self.diff_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.diff_req_tx.send((seq, bytes));
     }
@@ -385,6 +395,7 @@ impl BeatmapEditor {
             || (new.overall_difficulty() - orig.overall_difficulty()).abs() > 1e-6
             || (self.bpm_rate - 1.0).abs() > 0.001
             || self.no_spinners
+            || (self.no_lns && orig.mode() == GameMode::Mania && orig.has_long_notes())
     }
 
     pub fn set_hp(&mut self, value: f64) {
@@ -612,6 +623,15 @@ impl BeatmapEditor {
         self.no_spinners = !self.no_spinners;
     }
 
+    pub fn toggle_no_lns(&mut self) {
+        self.no_lns = !self.no_lns;
+        if self.state != EditorState::NotReady
+            && self.get_mode() == Some(GameMode::Mania)
+        {
+            self.request_diff_calc();
+        }
+    }
+
     pub fn toggle_high_quality_mp3s(&mut self) {
         self.high_quality_mp3s = !self.high_quality_mp3s;
     }
@@ -774,6 +794,7 @@ impl BeatmapEditor {
         let bpm_rate = self.bpm_rate;
         let change_pitch = self.change_pitch;
         let no_spinners = self.no_spinners;
+        let no_lns = self.no_lns;
         let high_quality = self.high_quality_mp3s;
         let songs_folder = self.settings.songs_folder.clone();
         let base_dir = self.base_dir.clone();
@@ -788,6 +809,7 @@ impl BeatmapEditor {
                     bpm_rate,
                     change_pitch,
                     no_spinners,
+                    no_lns,
                     high_quality,
                     &songs_folder,
                     &base_dir,
@@ -837,6 +859,7 @@ fn generate_beatmap_blocking(
     bpm_rate: f64,
     change_pitch: bool,
     no_spinners: bool,
+    no_lns: bool,
     high_quality: bool,
     songs_folder: &str,
     base_dir: &Path,
@@ -844,7 +867,15 @@ fn generate_beatmap_blocking(
     let compensate_for_dt = new.approach_rate() > 10.0 || new.overall_difficulty() > 10.0;
 
     let mut export = new.clone();
-    modify_beatmap_metadata(&mut export, orig, new, bpm_rate, change_pitch, compensate_for_dt);
+    modify_beatmap_metadata(
+        &mut export,
+        orig,
+        new,
+        bpm_rate,
+        change_pitch,
+        no_lns,
+        compensate_for_dt,
+    );
 
     if compensate_for_dt {
         export.set_approach_rate(diff_calc::calculate_multiplied_ar(
@@ -864,6 +895,9 @@ fn generate_beatmap_blocking(
 
     if no_spinners {
         export.remove_spinners();
+    }
+    if no_lns && orig.mode() == GameMode::Mania {
+        export.remove_long_notes();
     }
 
     let song_dir = orig
@@ -959,6 +993,7 @@ fn modify_beatmap_metadata(
     new: &Beatmap,
     multiplier: f64,
     change_pitch: bool,
+    no_lns: bool,
     pre_dt: bool,
 ) {
     let audio_stem = Path::new(map.audio_filename())
@@ -1023,6 +1058,9 @@ fn modify_beatmap_metadata(
     }
     if (new.overall_difficulty() - scaled_od).abs() > 1e-6 || new.overall_difficulty() > 10.0 {
         suffix.push_str(&format!(" OD{}", format_decimal_trim(new.overall_difficulty(), 1)));
+    }
+    if no_lns && mode == GameMode::Mania && orig.has_long_notes() {
+        suffix.push_str(" NLN");
     }
 
     if !suffix.is_empty() {

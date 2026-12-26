@@ -8,7 +8,7 @@ pub const SETTINGS_FILE: &str = "osu-trainer-settings.json";
 pub const USER_PROFILES_FILE: &str = "userprofiles.txt";
 pub const VERSION_FILE: &str = "version.txt";
 pub const MP3_MANIFEST_FILE: &str = "modified_mp3_list.txt";
-pub const DEFAULT_VERSION: &str = "1.8.0";
+pub const DEFAULT_VERSION: &str = "1.8.1";
 
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()

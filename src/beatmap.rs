@@ -1026,6 +1026,44 @@ impl Beatmap {
         self.hit_objects = Arc::from(filtered);
     }
 
+    pub fn has_long_notes(&self) -> bool {
+        self.original_hit_objects
+            .iter()
+            .any(|o| matches!(o, HitObject::Hold(_)))
+    }
+
+    pub fn remove_long_notes(&mut self) {
+        if self.mode() != GameMode::Mania {
+            return;
+        }
+        let source = if self
+            .hit_objects
+            .iter()
+            .any(|o| !matches!(o, HitObject::Comment(_)))
+        {
+            &self.hit_objects
+        } else {
+            &self.original_hit_objects
+        };
+
+        let converted: Vec<HitObject> = source
+            .iter()
+            .map(|o| match o {
+                HitObject::Hold(h) => HitObject::HitCircle(ObjNoEndTime {
+                    x: h.x,
+                    y: h.y,
+                    time: h.time,
+                    typeval: (h.typeval & !128) | 1,
+                    hit_sound: h.hit_sound,
+                    remainder: h.remainder.clone(),
+                }),
+                other => other.clone(),
+            })
+            .collect();
+
+        self.hit_objects = Arc::from(converted);
+    }
+
     pub fn to_osu_string(&self) -> String {
         let estimated = 128
             + self.general.len() * 24
@@ -1867,6 +1905,48 @@ AudioFilename: a.mp3\n\
         assert_eq!(map.hit_object_count(), 3);
         assert!(map.hit_objects.iter().all(|o| !matches!(o, HitObject::Spinner(_))));
         assert!(matches!(&map.hit_objects[0], HitObject::HitCircle(o) if o.time == 500));
+    }
+
+    #[test]
+    fn remove_long_notes_converts_mania_holds_only() {
+        // Non-mania maps are untouched
+        let mut std_map = Beatmap::from_str(SAMPLE_OSU, PathBuf::from("std.osu")).unwrap();
+        assert!(std_map.has_long_notes());
+        std_map.remove_long_notes();
+        assert!(std_map.hit_objects.iter().any(|o| matches!(o, HitObject::Hold(_))));
+
+        // Mania map converts holds into normal hit circles preserving new-combo bit & hitsample
+        let mania_osu = "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[HitObjects]\n\
+64,192,1000,1,0,0:0:0:0:\n\
+192,192,2000,128,2,4000:0:0:0:0:custom.wav\n\
+320,192,3000,132,0,5000:0:0:0:0:\n";
+        let mut map = Beatmap::from_str(mania_osu, PathBuf::from("mania.osu")).unwrap();
+        assert!(map.has_long_notes());
+        map.set_rate(2.0);
+        map.remove_long_notes();
+
+        assert_eq!(map.hit_object_count(), 3);
+        assert!(map.hit_objects.iter().all(|o| !matches!(o, HitObject::Hold(_))));
+        assert!(matches!(
+            &map.hit_objects[0],
+            HitObject::HitCircle(o) if o.x == 64 && o.time == 500 && o.typeval == 1
+        ));
+        assert!(matches!(
+            &map.hit_objects[1],
+            HitObject::HitCircle(o)
+                if o.x == 192 && o.time == 1000 && o.typeval == 1 && o.hit_sound == 2 && o.remainder == "0:0:0:0:custom.wav"
+        ));
+        assert!(matches!(
+            &map.hit_objects[2],
+            HitObject::HitCircle(o) if o.x == 320 && o.time == 1500 && o.typeval == 5
+        ));
+
+        // Round-trip serialization preserves converted hit circles
+        let reparsed = Beatmap::from_str(&map.to_osu_string(), PathBuf::from("mania2.osu")).unwrap();
+        assert!(!reparsed.has_long_notes());
+        assert_eq!(reparsed.hit_object_count(), 3);
     }
 
     #[test]
