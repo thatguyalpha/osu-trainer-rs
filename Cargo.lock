@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "osu-trainer"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "osu-trainer-installer"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "flate2",
  "rfd",
