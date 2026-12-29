@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub const SETTINGS_FILE: &str = "osu-trainer-settings.json";
 pub const USER_PROFILES_FILE: &str = "userprofiles.txt";
-pub const VERSION_FILE: &str = "version.txt";
 pub const MP3_MANIFEST_FILE: &str = "modified_mp3_list.txt";
-pub const DEFAULT_VERSION: &str = "1.8.1";
+pub const APP_FOLDER_NAME: &str = "osu-trainer-rs";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -16,6 +16,51 @@ pub fn exe_dir() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Shared config dir for both Installed and Portable modes:
+/// `%LOCALAPPDATA%\osu-trainer-rs\config\`
+pub fn config_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join(APP_FOLDER_NAME).join("config");
+    }
+    exe_dir().join("config")
+}
+
+/// Temp directory for transient `.mp3` / `.osz` exports:
+/// `%TEMP%\osu-trainer-rs\`
+pub fn temp_work_dir() -> PathBuf {
+    std::env::temp_dir().join(APP_FOLDER_NAME)
+}
+
+/// Removes stale temporary `.mp3` / `.osz` exports from previous sessions.
+pub fn cleanup_temp_work_dir() {
+    let dir = temp_work_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// One-time migration copying legacy settings/profiles from `exe_dir()`
+/// into `%LOCALAPPDATA%\osu-trainer-rs\config\` when not yet present there.
+pub fn migrate_legacy_config_if_needed(from_dir: &Path, to_dir: &Path) {
+    if from_dir == to_dir {
+        return;
+    }
+    let _ = fs::create_dir_all(to_dir);
+    for file_name in [SETTINGS_FILE, USER_PROFILES_FILE] {
+        let src = from_dir.join(file_name);
+        let dst = to_dir.join(file_name);
+        if src.is_file() && !dst.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
 }
 
 pub fn load_settings(base_dir: &Path) -> AppSettings {
@@ -27,6 +72,7 @@ pub fn load_settings(base_dir: &Path) -> AppSettings {
 }
 
 pub fn save_settings(base_dir: &Path, settings: &AppSettings) -> Result<(), String> {
+    let _ = fs::create_dir_all(base_dir);
     let path = base_dir.join(SETTINGS_FILE);
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| format!("Failed to save settings: {e}"))
@@ -93,6 +139,7 @@ pub fn load_profiles(base_dir: &Path) -> [UserProfile; 4] {
 }
 
 pub fn save_profiles(base_dir: &Path, profiles: &[UserProfile; 4]) -> Result<(), String> {
+    let _ = fs::create_dir_all(base_dir);
     let path = base_dir.join(USER_PROFILES_FILE);
     let mut out = String::with_capacity(512);
     let bool_str = |b: bool| if b { "True" } else { "False" };
@@ -124,66 +171,8 @@ pub fn save_profiles(base_dir: &Path, profiles: &[UserProfile; 4]) -> Result<(),
     fs::write(&path, out).map_err(|e| format!("Unable to save profiles.\n\n{e}"))
 }
 
-pub fn read_version_string(base_dir: &Path) -> String {
-    let path = base_dir.join(VERSION_FILE);
-    let Ok(content) = fs::read_to_string(path) else {
-        return DEFAULT_VERSION.to_string();
-    };
-    for line in content.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("current version") {
-                let ver = v.trim();
-                if !ver.is_empty() {
-                    return ver.to_string();
-                }
-            }
-        }
-    }
-    DEFAULT_VERSION.to_string()
-}
-
-pub fn is_check_for_updates_enabled(base_dir: &Path) -> bool {
-    let path = base_dir.join(VERSION_FILE);
-    let Ok(content) = fs::read_to_string(path) else {
-        return true;
-    };
-    for line in content.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("check for updates") {
-                let val = v.trim().to_ascii_lowercase();
-                if val == "no" || val == "false" {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-pub fn toggle_check_for_updates(base_dir: &Path) -> Result<bool, String> {
-    let path = base_dir.join(VERSION_FILE);
-    let content = fs::read_to_string(&path).map_err(|_| "version.txt missing or corrupt.".to_string())?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let idx = lines
-        .iter()
-        .position(|l| {
-            l.split_once(':')
-                .map(|(k, _)| k.trim().eq_ignore_ascii_case("check for updates"))
-                .unwrap_or(false)
-        })
-        .ok_or_else(|| "version.txt missing or corrupt.".to_string())?;
-
-    let current_val = lines[idx]
-        .split_once(':')
-        .map(|(_, v)| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let new_val = current_val == "no" || current_val == "false";
-    lines[idx] = format!("check for updates: {}", if new_val { "true" } else { "false" });
-
-    let mut out = lines.join("\r\n");
-    out.push_str("\r\n");
-    fs::write(&path, out).map_err(|e| format!("Unable to write to version.txt: {e}"))?;
-    Ok(new_val)
+pub fn read_version_string() -> String {
+    APP_VERSION.to_string()
 }
 
 pub fn mp3_manifest_path(songs_folder: &str) -> PathBuf {
@@ -315,5 +304,30 @@ mod tests {
         let loaded = load_profiles(&dir);
         assert_eq!(profiles, loaded);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_legacy_config_copies_only_missing() {
+        let root = std::env::temp_dir().join(format!("osu_trainer_mig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let old = root.join("old");
+        let new = root.join("new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join(SETTINGS_FILE), r#"{"songs_folder":"legacy"}"#).unwrap();
+        fs::write(old.join(USER_PROFILES_FILE), "legacy-profiles").unwrap();
+        fs::write(new.join(USER_PROFILES_FILE), "keep-existing").unwrap();
+
+        migrate_legacy_config_if_needed(&old, &new);
+
+        assert_eq!(
+            fs::read_to_string(new.join(SETTINGS_FILE)).unwrap(),
+            r#"{"songs_folder":"legacy"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(new.join(USER_PROFILES_FILE)).unwrap(),
+            "keep-existing"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

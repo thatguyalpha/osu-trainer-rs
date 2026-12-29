@@ -862,7 +862,7 @@ fn generate_beatmap_blocking(
     no_lns: bool,
     high_quality: bool,
     songs_folder: &str,
-    base_dir: &Path,
+    _base_dir: &Path,
 ) -> Result<(), String> {
     let compensate_for_dt = new.approach_rate() > 10.0 || new.overall_difficulty() > 10.0;
 
@@ -911,7 +911,9 @@ fn generate_beatmap_blocking(
 
     if !audio_dest_in_songs.exists() {
         let in_audio = song_dir.join(orig.audio_filename());
-        let out_temp = base_dir.join(&export_audio_name);
+        let temp_dir = config::temp_work_dir();
+        let _ = fs::create_dir_all(&temp_dir);
+        let out_temp = temp_dir.join(&export_audio_name);
         audio::generate_audio_file(
             &in_audio,
             &out_temp,
@@ -950,7 +952,9 @@ fn generate_beatmap_blocking(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("beatmap");
-    let output_osz = base_dir.join(format!("{folder_name}.osz"));
+    let temp_dir = config::temp_work_dir();
+    let _ = fs::create_dir_all(&temp_dir);
+    let output_osz = temp_dir.join(format!("{folder_name}.osz"));
     if output_osz.exists() {
         let _ = fs::remove_file(&output_osz);
     }

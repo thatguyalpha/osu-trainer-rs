@@ -6,6 +6,7 @@ use crate::types::{
     BadBeatmapReason, EditorState, GameMode, HotkeyEvent, HotkeyVk, UnusedMp3Entry, colors,
     format_decimal_fixed, format_decimal_trim, format_file_size, quantize,
 };
+use crate::updater::{UpdateStatus, Updater, UpdateStatePayload};
 use crossbeam_channel::Receiver;
 use egui::{
     Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect,
@@ -162,11 +163,13 @@ pub struct OsuTrainerApp {
     btn_songs: OsuButtonAnim,
     btn_profiles: [OsuButtonAnim; 4],
 
-    // osu! watcher & global hotkeys
+    // osu! watcher, global hotkeys & auto-updater
     _watcher: OsuWatcher,
     osu_rx: Receiver<OsuUpdate>,
     hotkeys: GlobalHotkeys,
     hotkey_rx: Receiver<HotkeyEvent>,
+    updater: Updater,
+    updater_rx: Receiver<UpdateStatePayload>,
     game_running: bool,
     map_select_screen: bool,
     previous_beatmap_read: Option<String>,
@@ -187,7 +190,7 @@ impl OsuTrainerApp {
         cc.egui_ctx.set_visuals(visuals);
 
         let settings = config::load_settings(&base_dir);
-        let check_for_updates = config::is_check_for_updates_enabled(&base_dir);
+        let check_for_updates = !settings.do_not_check_for_updates;
         let editor = BeatmapEditor::new(base_dir, settings);
 
         let assets = Assets {
@@ -209,6 +212,7 @@ impl OsuTrainerApp {
         let (hotkeys, hotkey_rx) = GlobalHotkeys::start();
         hotkeys.set_hotkeys(editor.settings.hotkeys_array());
         hotkeys.set_active(false);
+        let (updater, updater_rx) = Updater::start(check_for_updates);
 
         let rate_text = format_decimal_fixed(editor.bpm_rate, 2);
 
@@ -242,6 +246,8 @@ impl OsuTrainerApp {
             osu_rx,
             hotkeys,
             hotkey_rx,
+            updater,
+            updater_rx,
             game_running: false,
             map_select_screen: false,
             previous_beatmap_read: None,
@@ -424,14 +430,63 @@ impl OsuTrainerApp {
             Color32::WHITE,
         );
 
-        // Close & minimize buttons
+        // Close, minimize & optional auto-update buttons
         let close_rect = Rect::from_min_size(pos2(rect.right() - 45.0, rect.top()), vec2(45.0, 30.0));
         let min_rect = Rect::from_min_size(pos2(rect.right() - 90.0, rect.top()), vec2(45.0, 30.0));
-        let drag_rect = Rect::from_min_max(rect.min, pos2(min_rect.left(), rect.bottom()));
+        let upd_status = self.updater.state().status;
+        let show_upd_btn = matches!(upd_status, UpdateStatus::Downloading | UpdateStatus::Downloaded);
+        let upd_rect = Rect::from_min_size(pos2(min_rect.left() - 36.0, rect.top()), vec2(36.0, 30.0));
+        let drag_right = if show_upd_btn { upd_rect.left() } else { min_rect.left() };
+        let drag_rect = Rect::from_min_max(rect.min, pos2(drag_right, rect.bottom()));
 
         let drag_resp = ui.interact(drag_rect, ui.scope_id().with("title_drag"), Sense::drag());
         if drag_resp.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        if show_upd_btn {
+            let upd_ver = self
+                .updater
+                .state()
+                .available_version
+                .clone()
+                .unwrap_or_default();
+            let upd_pct = self.updater.state().download_percent.unwrap_or(0);
+            let interactive = upd_status == UpdateStatus::Downloaded;
+            let sense = if interactive { Sense::click() } else { Sense::hover() };
+            let upd_resp = ui.interact(upd_rect, ui.scope_id().with("update_btn"), sense);
+
+            if interactive && upd_resp.hovered() {
+                ui.painter()
+                    .rect_filled(upd_rect, CornerRadius::ZERO, Color32::from_rgb(56, 46, 70));
+            }
+            let uc = upd_rect.center();
+            match upd_status {
+                UpdateStatus::Downloading => {
+                    draw_update_progress_icon(ui.painter(), uc, upd_pct);
+                    upd_resp.on_hover_text(format!("Downloading v{upd_ver} · {upd_pct}%"));
+                }
+                UpdateStatus::Downloaded => {
+                    draw_update_ready_icon(ui.painter(), uc, upd_resp.hovered());
+                    let clicked = upd_resp.clicked();
+                    upd_resp.on_hover_text(format!("v{upd_ver} ready · Click to restart"));
+                    if clicked {
+                        self.editor.save_all_config();
+                        match self.updater.apply_and_restart() {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                self.modal = ActiveModal::Message {
+                                    title: "Update failed".to_string(),
+                                    body: err,
+                                };
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
         let min_resp = ui.interact(min_rect, ui.scope_id().with("min_btn"), Sense::click());
@@ -1205,15 +1260,10 @@ impl OsuTrainerApp {
             false,
             true,
         ) {
-            match config::toggle_check_for_updates(&self.editor.base_dir) {
-                Ok(new_val) => self.check_for_updates = new_val,
-                Err(err) => {
-                    self.modal = ActiveModal::Message {
-                        title: "Error".to_string(),
-                        body: err,
-                    };
-                }
-            }
+            self.check_for_updates = upd;
+            self.editor.settings.do_not_check_for_updates = !upd;
+            self.updater.set_enabled(upd);
+            self.editor.save_all_config();
         }
     }
 
@@ -1559,8 +1609,11 @@ impl eframe::App for OsuTrainerApp {
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = now;
 
-        // Poll osu! memory, global hotkeys, and background threads
+        // Poll osu! memory, global hotkeys, updater, and background threads
         self.poll_osu_and_hotkeys(&ctx);
+        while let Ok(upd) = self.updater_rx.try_recv() {
+            self.updater.apply_event(upd);
+        }
 
         // Smooth star rating interpolation matching SongDisplay.cs (0.4 per 33ms)
         if (self.target_stars - self.display_stars).abs() > 0.001 {
@@ -2063,4 +2116,68 @@ fn flat_link_button(ui: &mut Ui, id: egui::Id, rect: Rect, text: &str) -> bool {
         colors::PALE_BLUE,
     );
     resp.clicked()
+}
+
+fn draw_update_progress_icon(painter: &egui::Painter, c: egui::Pos2, percent: u8) {
+    let radius = 9.0;
+    painter.circle_stroke(
+        c,
+        radius,
+        Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 255, 255, 56)),
+    );
+
+    let frac = (percent.min(100) as f32) / 100.0;
+    if frac > 0.01 {
+        let segs = ((frac * 32.0).ceil() as usize).max(2);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = frac * std::f32::consts::TAU;
+        let pts: Vec<egui::Pos2> = (0..=segs)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / segs as f32);
+                pos2(c.x + a.cos() * radius, c.y + a.sin() * radius)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(2.0, colors::PALE_BLUE)));
+    }
+
+    // Crisp download arrow centered inside progress ring
+    let arrow_col = Color32::from_rgb(240, 240, 240);
+    let stroke = Stroke::new(1.6, arrow_col);
+    painter.line_segment([pos2(c.x, c.y - 4.0), pos2(c.x, c.y + 3.0)], stroke);
+    painter.line_segment([pos2(c.x - 3.0, c.y + 0.3), pos2(c.x, c.y + 3.3)], stroke);
+    painter.line_segment([pos2(c.x + 3.0, c.y + 0.3), pos2(c.x, c.y + 3.3)], stroke);
+}
+
+fn draw_update_ready_icon(painter: &egui::Painter, c: egui::Pos2, hovered: bool) {
+    let fg = if hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(232, 232, 232)
+    };
+    let radius = 7.2;
+    let stroke = Stroke::new(1.8, fg);
+
+    // Circular restart arc (~290 degrees)
+    let start = -0.55_f32;
+    let sweep = 5.15_f32;
+    let segs = 28usize;
+    let pts: Vec<egui::Pos2> = (0..=segs)
+        .map(|i| {
+            let a = start + sweep * (i as f32 / segs as f32);
+            pos2(c.x + a.cos() * radius, c.y + a.sin() * radius)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+
+    // Arrowhead at top-right arc start
+    let tip = pos2(c.x + start.cos() * radius, c.y + start.sin() * radius);
+    painter.line_segment([tip, pos2(tip.x + 0.2, tip.y - 3.8)], stroke);
+    painter.line_segment([tip, pos2(tip.x - 3.8, tip.y - 0.5)], stroke);
+
+    // Mint checkmark badge at bottom-right
+    let bc = pos2(c.x + 5.8, c.y + 5.2);
+    painter.circle_filled(bc, 4.6, colors::EASIER);
+    let chk = Stroke::new(1.7, Color32::from_rgb(24, 38, 32));
+    painter.line_segment([pos2(bc.x - 2.1, bc.y + 0.1), pos2(bc.x - 0.5, bc.y + 1.6)], chk);
+    painter.line_segment([pos2(bc.x - 0.5, bc.y + 1.6), pos2(bc.x + 2.3, bc.y - 1.5)], chk);
 }

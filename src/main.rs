@@ -9,6 +9,7 @@ mod hotkeys;
 mod osu_memory;
 mod types;
 mod ui;
+mod updater;
 
 use egui::ViewportBuilder;
 use std::sync::Arc;
@@ -26,9 +27,15 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    let base_dir = config::exe_dir();
-    let _ = std::env::set_current_dir(&base_dir);
-    let version = config::read_version_string(&base_dir);
+    updater::cleanup_portable_update_artifacts();
+    config::cleanup_temp_work_dir();
+
+    let exe_dir = config::exe_dir();
+    let config_dir = config::config_dir();
+    config::migrate_legacy_config_if_needed(&exe_dir, &config_dir);
+    let _ = std::fs::create_dir_all(&config_dir);
+    let _ = std::env::set_current_dir(&exe_dir);
+    let version = config::read_version_string();
 
     let mut viewport = ViewportBuilder::default()
         .with_title(format!("osu trainer {version}"))
@@ -49,6 +56,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "osu-trainer",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::OsuTrainerApp::new(cc, base_dir, version)))),
+        Box::new(move |cc| Ok(Box::new(ui::OsuTrainerApp::new(cc, config_dir, version)))),
     )
 }
