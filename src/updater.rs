@@ -221,7 +221,11 @@ fn user_agent() -> &'static str {
 }
 
 fn make_agent(timeout: Duration) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     let config = ureq::Agent::config_builder()
+        .tls_config(tls)
         .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
         .timeout_global(Some(timeout))
         .user_agent(user_agent())
