@@ -159,12 +159,99 @@ impl HotkeyVk {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LnMeasureUnit {
+    #[default]
+    BeatSnap,
+    Ms,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FullLnSettings {
+    pub gap_value: i32,
+    pub gap_unit: LnMeasureUnit,
+    pub min_len_value: i32,
+    pub min_len_unit: LnMeasureUnit,
+    pub override_existing_lns: bool,
+}
+
+impl Default for FullLnSettings {
+    fn default() -> Self {
+        Self {
+            gap_value: 4,
+            gap_unit: LnMeasureUnit::BeatSnap,
+            min_len_value: 4,
+            min_len_unit: LnMeasureUnit::BeatSnap,
+            override_existing_lns: true,
+        }
+    }
+}
+
+impl FullLnSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.gap_value = match self.gap_unit {
+            LnMeasureUnit::BeatSnap => self.gap_value.clamp(1, 1000),
+            LnMeasureUnit::Ms => self.gap_value.clamp(0, 1000),
+        };
+        self.min_len_value = match self.min_len_unit {
+            LnMeasureUnit::BeatSnap => self.min_len_value.clamp(1, 1000),
+            LnMeasureUnit::Ms => self.min_len_value.clamp(0, 1000),
+        };
+        self
+    }
+
+    pub fn format_unit_value(value: i32, unit: LnMeasureUnit) -> String {
+        match unit {
+            LnMeasureUnit::BeatSnap => format!("1/{}", value.max(1)),
+            LnMeasureUnit::Ms => format!("{}ms", value.max(0)),
+        }
+    }
+
+    pub fn format_compact_token(prefix: &str, value: i32, unit: LnMeasureUnit) -> String {
+        match unit {
+            LnMeasureUnit::BeatSnap => format!("{prefix}{}", value.max(1)),
+            LnMeasureUnit::Ms => format!("{prefix}{}ms", value.max(0)),
+        }
+    }
+
+    pub fn summary(self) -> String {
+        let mode = if self.override_existing_lns { "FLN" } else { "INV" };
+        format!(
+            "{mode} ({}, {})",
+            Self::format_unit_value(self.gap_value, self.gap_unit),
+            Self::format_unit_value(self.min_len_value, self.min_len_unit),
+        )
+    }
+
+    pub fn diff_suffix(self) -> String {
+        let s = self.sanitized();
+        let mut out = if s.override_existing_lns {
+            " FLN".to_string()
+        } else {
+            " INV".to_string()
+        };
+        if s.gap_unit != LnMeasureUnit::BeatSnap || s.gap_value != 4 {
+            out.push(' ');
+            out.push_str(&Self::format_compact_token("BG", s.gap_value, s.gap_unit));
+        }
+        if s.min_len_unit != LnMeasureUnit::BeatSnap || s.min_len_value != 4 {
+            out.push(' ');
+            out.push_str(&Self::format_compact_token("ML", s.min_len_value, s.min_len_unit));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub songs_folder: String,
     pub no_spinners: bool,
     pub no_lns: bool,
+    pub full_ln: bool,
+    pub full_ln_settings: FullLnSettings,
+    pub no_sv: bool,
     pub change_pitch: bool,
     pub high_ar_od_message_shown: bool,
     pub do_not_check_for_updates: bool,
@@ -193,6 +280,9 @@ impl Default for AppSettings {
             songs_folder: String::new(),
             no_spinners: false,
             no_lns: false,
+            full_ln: false,
+            full_ln_settings: FullLnSettings::default(),
+            no_sv: false,
             change_pitch: false,
             high_ar_od_message_shown: false,
             do_not_check_for_updates: false,

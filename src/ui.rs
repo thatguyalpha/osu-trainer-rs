@@ -3,8 +3,8 @@ use crate::editor::BeatmapEditor;
 use crate::hotkeys::{self, GlobalHotkeys};
 use crate::osu_memory::{OsuUpdate, OsuWatcher};
 use crate::types::{
-    BadBeatmapReason, EditorState, GameMode, HotkeyEvent, HotkeyVk, UnusedMp3Entry, colors,
-    format_decimal_fixed, format_decimal_trim, format_file_size, quantize,
+    BadBeatmapReason, EditorState, FullLnSettings, GameMode, HotkeyEvent, HotkeyVk, LnMeasureUnit,
+    UnusedMp3Entry, colors, format_decimal_fixed, format_decimal_trim, format_file_size, quantize,
 };
 use crate::updater::{UpdateStatus, Updater, UpdateStatePayload};
 use crossbeam_channel::Receiver;
@@ -30,7 +30,7 @@ const IMG_APP_ICON: &[u8] = include_bytes!("../assets/oof.ico");
 const WIN_WIDTH: f32 = 427.0;
 const WIN_HEIGHT_NOT_READY: f32 = 493.0;
 const WIN_HEIGHT_READY: f32 = 531.0;
-const EXTRAS_HEIGHT: f32 = 132.0;
+const EXTRAS_HEIGHT: f32 = 162.0;
 
 #[derive(Clone)]
 struct Triangle {
@@ -127,6 +127,7 @@ enum ActiveModal {
     SongsFolder { input: String },
     RenameProfile { index: usize, input: String },
     Hotkeys { keys: [HotkeyVk; 5], editing: Option<usize>, conflict: Option<usize> },
+    FullLnOptions,
     DeleteMp3s { entries: Vec<UnusedMp3Entry>, total_bytes: u64 },
     Message { title: String, body: String },
 }
@@ -1223,7 +1224,20 @@ impl OsuTrainerApp {
             self.editor.toggle_no_lns();
         }
 
-        // Right-side flat buttons: Edit Hotkeys, Delete Unused MP3s, Check for updates
+        let mut nsv = self.editor.no_sv;
+        if osu_checkbox(
+            ui,
+            ui.scope_id().with("no_sv"),
+            Rect::from_min_size(pos2(outer.left() + 2.0, outer.top() + 129.0), vec2(124.0, 24.0)),
+            "No SV",
+            &mut nsv,
+            true,
+            is_mania,
+        ) {
+            self.editor.toggle_no_sv();
+        }
+
+        // Right-side flat buttons: Edit Hotkeys, Delete Unused MP3s, Check for updates, Full LN
         let edit_hk_rect = Rect::from_min_size(pos2(outer.left() + 328.0, outer.top() + 11.0), vec2(89.0, 23.0));
         if flat_link_button(ui, ui.scope_id().with("edit_hk"), edit_hk_rect, "Edit Hotkeys") {
             self.modal = ActiveModal::Hotkeys {
@@ -1254,7 +1268,7 @@ impl OsuTrainerApp {
         if osu_checkbox(
             ui,
             ui.scope_id().with("updates_check"),
-            Rect::from_min_size(pos2(outer.left() + 251.0, outer.top() + 69.0), vec2(160.0, 24.0)),
+            Rect::from_min_size(pos2(outer.left() + 265.0, outer.top() + 69.0), vec2(160.0, 24.0)),
             "Check for updates",
             &mut upd,
             false,
@@ -1264,6 +1278,34 @@ impl OsuTrainerApp {
             self.editor.settings.do_not_check_for_updates = !upd;
             self.updater.set_enabled(upd);
             self.editor.save_all_config();
+        }
+
+        let mut fln = self.editor.full_ln;
+        if osu_checkbox(
+            ui,
+            ui.scope_id().with("full_ln"),
+            Rect::from_min_size(pos2(outer.left() + 265.0, outer.top() + 99.0), vec2(160.0, 24.0)),
+            "Full LN",
+            &mut fln,
+            false,
+            is_mania,
+        ) {
+            self.editor.toggle_full_ln();
+        }
+
+        let fln_summary = self.editor.full_ln_settings.summary();
+        let fln_galley = ui.painter().layout_no_wrap(
+            fln_summary.clone(),
+            FontId::proportional(11.5),
+            colors::PALE_BLUE,
+        );
+        let fln_w = (fln_galley.size().x + 12.0).max(60.0);
+        let fln_opts_rect = Rect::from_min_size(
+            pos2(outer.left() + 417.0 - fln_w, outer.top() + 129.0),
+            vec2(fln_w, 24.0),
+        );
+        if flat_link_button(ui, ui.scope_id().with("full_ln_opts"), fln_opts_rect, &fln_summary) {
+            self.modal = ActiveModal::FullLnOptions;
         }
     }
 
@@ -1495,6 +1537,76 @@ impl OsuTrainerApp {
                             }
                         });
                     });
+            }
+            ActiveModal::FullLnOptions => {
+                let mut next_settings = self.editor.full_ln_settings;
+                let mut changed = false;
+                egui::Window::new("Full LN Settings")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                    .fixed_size(vec2(380.0, 215.0))
+                    .show(ctx, |ui| {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close_modal = true;
+                        }
+
+                        ui.colored_label(colors::PALE_BLUE, "Mode");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(next_settings.override_existing_lns, "FLN (override LNs)")
+                                .clicked()
+                                && !next_settings.override_existing_lns
+                            {
+                                next_settings.override_existing_lns = true;
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label(!next_settings.override_existing_lns, "INV (keep existing LNs)")
+                                .clicked()
+                                && next_settings.override_existing_lns
+                            {
+                                next_settings.override_existing_lns = false;
+                                changed = true;
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.colored_label(colors::PALE_BLUE, "Release Gap");
+                        changed |= full_ln_measure_row(
+                            ui,
+                            "gap",
+                            &mut next_settings.gap_value,
+                            &mut next_settings.gap_unit,
+                        );
+
+                        ui.add_space(8.0);
+                        ui.colored_label(colors::PALE_BLUE, "Minimum LN Length");
+                        changed |= full_ln_measure_row(
+                            ui,
+                            "min_len",
+                            &mut next_settings.min_len_value,
+                            &mut next_settings.min_len_unit,
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Defaults").clicked() {
+                                next_settings = FullLnSettings::default();
+                                changed = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Done").clicked() {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                    });
+
+                if changed {
+                    self.editor.set_full_ln_settings(next_settings);
+                    self.editor.save_all_config();
+                }
             }
             ActiveModal::DeleteMp3s {
                 entries,
@@ -2101,6 +2213,63 @@ fn mask_rounded_corners(painter: &egui::Painter, rect: Rect, radius: f32, bg: Co
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+fn full_ln_measure_row(
+    ui: &mut Ui,
+    id_prefix: &str,
+    value: &mut i32,
+    unit: &mut LnMeasureUnit,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        for preset in [2, 3, 4, 6, 8] {
+            let active = *unit == LnMeasureUnit::BeatSnap && *value == preset;
+            if ui
+                .selectable_label(active, format!("1/{preset}"))
+                .clicked()
+                && !active
+            {
+                *unit = LnMeasureUnit::BeatSnap;
+                *value = preset;
+                changed = true;
+            }
+        }
+        let is_custom_beat = *unit == LnMeasureUnit::BeatSnap && ![2, 3, 4, 6, 8].contains(value);
+        if ui
+            .selectable_label(is_custom_beat, "1/N")
+            .clicked()
+            && *unit != LnMeasureUnit::BeatSnap
+        {
+            *unit = LnMeasureUnit::BeatSnap;
+            *value = 4;
+            changed = true;
+        }
+        if ui
+            .selectable_label(*unit == LnMeasureUnit::Ms, "ms")
+            .clicked()
+            && *unit != LnMeasureUnit::Ms
+        {
+            *unit = LnMeasureUnit::Ms;
+            *value = 50;
+            changed = true;
+        }
+
+        let (min_v, max_v, prefix, suffix) = match *unit {
+            LnMeasureUnit::BeatSnap => (1, 1000, "1/", ""),
+            LnMeasureUnit::Ms => (0, 1000, "", "ms"),
+        };
+        let prev = *value;
+        let drag = egui::DragValue::new(value)
+            .range(min_v..=max_v)
+            .speed(1)
+            .prefix(prefix)
+            .suffix(suffix);
+        if ui.push_id(id_prefix, |ui| ui.add(drag)).inner.changed() && *value != prev {
+            changed = true;
+        }
+    });
+    changed
 }
 
 fn flat_link_button(ui: &mut Ui, id: egui::Id, rect: Rect, text: &str) -> bool {

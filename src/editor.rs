@@ -4,8 +4,8 @@ use crate::config;
 use crate::diff_calc;
 use crate::osu_memory;
 use crate::types::{
-    AppSettings, BadBeatmapReason, EditorState, GameMode, UserProfile, format_decimal_trim,
-    normalize_filename_text,
+    AppSettings, BadBeatmapReason, EditorState, FullLnSettings, GameMode, UserProfile,
+    format_decimal_trim, normalize_filename_text,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::fs::{self, File};
@@ -64,6 +64,9 @@ pub struct BeatmapEditor {
     pub force_hardrock_circlesize: bool,
     pub no_spinners: bool,
     pub no_lns: bool,
+    pub full_ln: bool,
+    pub full_ln_settings: FullLnSettings,
+    pub no_sv: bool,
     pub change_pitch: bool,
     pub high_quality_mp3s: bool,
 
@@ -106,6 +109,9 @@ impl BeatmapEditor {
         let change_pitch = settings.change_pitch;
         let no_spinners = settings.no_spinners;
         let no_lns = settings.no_lns;
+        let full_ln = settings.full_ln && !no_lns;
+        let full_ln_settings = settings.full_ln_settings.sanitized();
+        let no_sv = settings.no_sv;
         let high_quality_mp3s = settings.high_quality_mp3s;
         let user_profiles = config::load_profiles(&base_dir);
 
@@ -195,6 +201,9 @@ impl BeatmapEditor {
             force_hardrock_circlesize: false,
             no_spinners,
             no_lns,
+            full_ln,
+            full_ln_settings,
+            no_sv,
             change_pitch,
             high_quality_mp3s,
             user_profiles,
@@ -230,6 +239,9 @@ impl BeatmapEditor {
         self.settings.change_pitch = self.change_pitch;
         self.settings.no_spinners = self.no_spinners;
         self.settings.no_lns = self.no_lns;
+        self.settings.full_ln = self.full_ln;
+        self.settings.full_ln_settings = self.full_ln_settings;
+        self.settings.no_sv = self.no_sv;
         self.settings.high_quality_mp3s = self.high_quality_mp3s;
 
         let _ = config::save_settings(&self.base_dir, &self.settings);
@@ -248,6 +260,10 @@ impl BeatmapEditor {
         let bytes = if self.no_lns && map.mode() == GameMode::Mania && map.has_long_notes() {
             let mut preview = map.clone();
             preview.remove_long_notes();
+            preview.to_osu_string().into_bytes()
+        } else if self.full_ln && map.mode() == GameMode::Mania {
+            let mut preview = map.clone();
+            preview.convert_to_long_notes(self.full_ln_settings, 1.0);
             preview.to_osu_string().into_bytes()
         } else {
             map.to_osu_string().into_bytes()
@@ -396,6 +412,10 @@ impl BeatmapEditor {
             || (self.bpm_rate - 1.0).abs() > 0.001
             || self.no_spinners
             || (self.no_lns && orig.mode() == GameMode::Mania && orig.has_long_notes())
+            || (self.full_ln
+                && orig.mode() == GameMode::Mania
+                && (self.full_ln_settings.override_existing_lns || orig.has_hit_circles()))
+            || (self.no_sv && orig.mode() == GameMode::Mania && orig.has_sv())
     }
 
     pub fn set_hp(&mut self, value: f64) {
@@ -625,11 +645,44 @@ impl BeatmapEditor {
 
     pub fn toggle_no_lns(&mut self) {
         self.no_lns = !self.no_lns;
+        if self.no_lns {
+            self.full_ln = false;
+        }
         if self.state != EditorState::NotReady
             && self.get_mode() == Some(GameMode::Mania)
         {
             self.request_diff_calc();
         }
+    }
+
+    pub fn toggle_full_ln(&mut self) {
+        self.full_ln = !self.full_ln;
+        if self.full_ln {
+            self.no_lns = false;
+        }
+        if self.state != EditorState::NotReady
+            && self.get_mode() == Some(GameMode::Mania)
+        {
+            self.request_diff_calc();
+        }
+    }
+
+    pub fn set_full_ln_settings(&mut self, settings: FullLnSettings) {
+        let sanitized = settings.sanitized();
+        if self.full_ln_settings == sanitized {
+            return;
+        }
+        self.full_ln_settings = sanitized;
+        if self.full_ln
+            && self.state != EditorState::NotReady
+            && self.get_mode() == Some(GameMode::Mania)
+        {
+            self.request_diff_calc();
+        }
+    }
+
+    pub fn toggle_no_sv(&mut self) {
+        self.no_sv = !self.no_sv;
     }
 
     pub fn toggle_high_quality_mp3s(&mut self) {
@@ -795,6 +848,9 @@ impl BeatmapEditor {
         let change_pitch = self.change_pitch;
         let no_spinners = self.no_spinners;
         let no_lns = self.no_lns;
+        let full_ln = self.full_ln;
+        let full_ln_settings = self.full_ln_settings;
+        let no_sv = self.no_sv;
         let high_quality = self.high_quality_mp3s;
         let songs_folder = self.settings.songs_folder.clone();
         let base_dir = self.base_dir.clone();
@@ -810,6 +866,9 @@ impl BeatmapEditor {
                     change_pitch,
                     no_spinners,
                     no_lns,
+                    full_ln,
+                    full_ln_settings,
+                    no_sv,
                     high_quality,
                     &songs_folder,
                     &base_dir,
@@ -860,6 +919,9 @@ fn generate_beatmap_blocking(
     change_pitch: bool,
     no_spinners: bool,
     no_lns: bool,
+    full_ln: bool,
+    full_ln_settings: FullLnSettings,
+    no_sv: bool,
     high_quality: bool,
     songs_folder: &str,
     _base_dir: &Path,
@@ -874,6 +936,9 @@ fn generate_beatmap_blocking(
         bpm_rate,
         change_pitch,
         no_lns,
+        full_ln,
+        full_ln_settings,
+        no_sv,
         compensate_for_dt,
     );
 
@@ -898,6 +963,12 @@ fn generate_beatmap_blocking(
     }
     if no_lns && orig.mode() == GameMode::Mania {
         export.remove_long_notes();
+    } else if full_ln && orig.mode() == GameMode::Mania {
+        let ms_scale = if compensate_for_dt { 1.5 } else { 1.0 };
+        export.convert_to_long_notes(full_ln_settings, ms_scale);
+    }
+    if no_sv && orig.mode() == GameMode::Mania {
+        export.remove_sv();
     }
 
     let song_dir = orig
@@ -991,6 +1062,7 @@ fn generate_beatmap_blocking(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn modify_beatmap_metadata(
     map: &mut Beatmap,
     orig: &Beatmap,
@@ -998,6 +1070,9 @@ fn modify_beatmap_metadata(
     multiplier: f64,
     change_pitch: bool,
     no_lns: bool,
+    full_ln: bool,
+    full_ln_settings: FullLnSettings,
+    no_sv: bool,
     pre_dt: bool,
 ) {
     let audio_stem = Path::new(map.audio_filename())
@@ -1065,6 +1140,14 @@ fn modify_beatmap_metadata(
     }
     if no_lns && mode == GameMode::Mania && orig.has_long_notes() {
         suffix.push_str(" NLN");
+    } else if full_ln
+        && mode == GameMode::Mania
+        && (full_ln_settings.override_existing_lns || orig.has_hit_circles())
+    {
+        suffix.push_str(&full_ln_settings.diff_suffix());
+    }
+    if no_sv && mode == GameMode::Mania && orig.has_sv() {
+        suffix.push_str(" NSV");
     }
 
     if !suffix.is_empty() {

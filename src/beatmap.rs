@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::types::GameMode;
+use crate::types::{FullLnSettings, GameMode, LnMeasureUnit};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeneralInfo {
@@ -1032,6 +1032,140 @@ impl Beatmap {
             .any(|o| matches!(o, HitObject::Hold(_)))
     }
 
+    pub fn has_hit_circles(&self) -> bool {
+        self.original_hit_objects
+            .iter()
+            .any(|o| matches!(o, HitObject::HitCircle(_)))
+    }
+
+    pub fn has_sv(&self) -> bool {
+        if self.mode() != GameMode::Mania {
+            return false;
+        }
+        let red_lines = self.uninherited_timing_points();
+        if let Some(first) = red_lines.first() {
+            let first_bits = first.beat_length.to_bits();
+            if red_lines.iter().any(|tp| tp.beat_length.to_bits() != first_bits) {
+                return true;
+            }
+        }
+        self.timing_points.iter().any(|tp| match tp {
+            TimingPoint::TimingPoint(t) if !t.uninherited => (t.beat_length + 100.0).abs() > 1e-3,
+            _ => false,
+        })
+    }
+
+    /// Removes osu!mania SV variations and normalizes scroll speed to the map's
+    /// longest-duration BPM across BPM changes while keeping red-line beat timing
+    /// and metadata-changing inherited lines (volume, samples, kiai) intact.
+    pub fn remove_sv(&mut self) {
+        if self.mode() != GameMode::Mania {
+            return;
+        }
+
+        let mut red_lines: Vec<&Tp> = self.uninherited_timing_points();
+        if red_lines.is_empty() {
+            return;
+        }
+        red_lines.sort_by_key(|tp| tp.time);
+
+        let last_object_time = self
+            .hit_objects
+            .iter()
+            .filter_map(|o| match o {
+                HitObject::Hold(h) => Some(h.end_time.max(h.time)),
+                HitObject::Spinner(s) => Some(s.end_time.max(s.time)),
+                other => other.time(),
+            })
+            .max()
+            .unwrap_or(red_lines.last().unwrap().time);
+
+        // Dominant beat length by total summed duration (ties broken by first-seen order).
+        let mut sums: HashMap<u64, (usize, f64, i64)> = HashMap::new();
+        let mut next_order = 0usize;
+        for (i, tp) in red_lines.iter().enumerate() {
+            let duration = if let Some(next_tp) = red_lines.get(i + 1) {
+                (next_tp.time as i64 - tp.time as i64).max(0)
+            } else {
+                (last_object_time as i64 - tp.time as i64).max(0)
+            };
+            let entry = sums.entry(tp.beat_length.to_bits()).or_insert_with(|| {
+                let order = next_order;
+                next_order += 1;
+                (order, tp.beat_length, 0)
+            });
+            entry.2 += duration;
+        }
+        let base_beat_length = sums
+            .into_values()
+            .max_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)))
+            .map(|(_, bl, _)| bl)
+            .unwrap_or(red_lines[0].beat_length);
+
+        let norm_sv = |red_bl: f64| -> f64 {
+            (-(base_beat_length / red_bl) * 100.0).clamp(-10_000.0, -10.0)
+        };
+
+        // Keep comments in place at the top; sort timing points stably so red lines
+        // precede green lines sharing the same timestamp.
+        let mut comments: Vec<TimingPoint> = Vec::new();
+        let mut points: Vec<&Tp> = Vec::new();
+        for tp in self.timing_points.iter() {
+            match tp {
+                TimingPoint::Comment(_) => comments.push(tp.clone()),
+                TimingPoint::TimingPoint(t) => points.push(t),
+            }
+        }
+        points.sort_by_key(|t| (t.time, !t.uninherited));
+
+        let mut out: Vec<TimingPoint> = Vec::with_capacity(comments.len() + red_lines.len() * 2);
+        out.extend(comments);
+
+        let mut active_norm_bl = norm_sv(red_lines[0].beat_length);
+        let mut last_meta: Option<(i32, i32, i32, i32)> = None;
+
+        for t in points {
+            if t.uninherited {
+                if t.beat_length <= 0.0 || !t.beat_length.is_finite() {
+                    continue;
+                }
+                let norm_bl = norm_sv(t.beat_length);
+                active_norm_bl = norm_bl;
+                out.push(TimingPoint::TimingPoint(t.clone()));
+                if (norm_bl + 100.0).abs() > 1e-6 {
+                    out.push(TimingPoint::TimingPoint(Tp {
+                        time: t.time,
+                        beat_length: norm_bl,
+                        meter: t.meter,
+                        sample_set: t.sample_set,
+                        sample_index: t.sample_index,
+                        volume: t.volume,
+                        uninherited: false,
+                        effects: t.effects,
+                    }));
+                }
+                last_meta = Some((t.sample_set, t.sample_index, t.volume, t.effects));
+            } else {
+                let meta = (t.sample_set, t.sample_index, t.volume, t.effects);
+                if last_meta != Some(meta) {
+                    out.push(TimingPoint::TimingPoint(Tp {
+                        time: t.time,
+                        beat_length: active_norm_bl,
+                        meter: t.meter,
+                        sample_set: t.sample_set,
+                        sample_index: t.sample_index,
+                        volume: t.volume,
+                        uninherited: false,
+                        effects: t.effects,
+                    }));
+                    last_meta = Some(meta);
+                }
+            }
+        }
+
+        self.timing_points = Arc::from(out);
+    }
+
     pub fn remove_long_notes(&mut self) {
         if self.mode() != GameMode::Mania {
             return;
@@ -1058,6 +1192,176 @@ impl Beatmap {
                     remainder: h.remainder.clone(),
                 }),
                 other => other.clone(),
+            })
+            .collect();
+
+        self.hit_objects = Arc::from(converted);
+    }
+
+    /// Converts osu!mania notes into long notes using per-timing-point local BPM,
+    /// configurable release gap and minimum LN length (beat snap or ms), and
+    /// 2 ms rounding leniency (inspired by osuLNmaster, preserving combo bits and hitsamples).
+    /// `ms_scale` scales raw millisecond parameters (pass `1.5` when pre-compensating for DT).
+    pub fn convert_to_long_notes(&mut self, settings: FullLnSettings, ms_scale: f64) {
+        if self.mode() != GameMode::Mania {
+            return;
+        }
+        const MIN_LEN_LENIENCY_MS: i32 = 2;
+        let settings = settings.sanitized();
+
+        let source = if self
+            .hit_objects
+            .iter()
+            .any(|o| !matches!(o, HitObject::Comment(_)))
+        {
+            &self.hit_objects
+        } else {
+            &self.original_hit_objects
+        };
+
+        let mut red_lines: Vec<(i32, f64)> = self
+            .uninherited_timing_points()
+            .into_iter()
+            .map(|tp| (tp.time, tp.beat_length))
+            .collect();
+        red_lines.sort_by_key(|&(t, _)| t);
+
+        if red_lines.is_empty()
+            && (settings.gap_unit == LnMeasureUnit::BeatSnap
+                || settings.min_len_unit == LnMeasureUnit::BeatSnap)
+        {
+            return;
+        }
+
+        let beat_length_at = |time: i32| -> Option<f64> {
+            if red_lines.is_empty() {
+                return None;
+            }
+            let idx = red_lines.partition_point(|&(t, _)| t <= time);
+            Some(red_lines[idx.saturating_sub(1)].1)
+        };
+        let beat_length_before = |time: i32| -> Option<f64> {
+            if red_lines.is_empty() {
+                return None;
+            }
+            let idx = red_lines.partition_point(|&(t, _)| t < time);
+            Some(red_lines[idx.saturating_sub(1)].1)
+        };
+
+        let keys = (self.circle_size().round() as i64).max(1);
+        let lane_of = |x: i32| -> i64 { ((x.clamp(0, 511) as i64) * keys) / 512 };
+
+        // Sort playable mania notes chronologically to find each note's next note in the same lane.
+        let mut order: Vec<(usize, i64, i32)> = source
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, obj)| match obj {
+                HitObject::HitCircle(o) => Some((idx, lane_of(o.x), o.time)),
+                HitObject::Hold(o) => Some((idx, lane_of(o.x), o.time)),
+                _ => None,
+            })
+            .collect();
+        order.sort_by_key(|&(idx, _, time)| (time, idx));
+
+        let mut next_times: Vec<Option<i32>> = vec![None; source.len()];
+        let mut last_seen: HashMap<i64, (i32, Option<i32>)> = HashMap::new();
+        for &(idx, lane, time) in order.iter().rev() {
+            let next_strictly_later = match last_seen.get(&lane).copied() {
+                None => {
+                    last_seen.insert(lane, (time, None));
+                    None
+                }
+                Some((seen_time, _)) if seen_time > time => {
+                    last_seen.insert(lane, (time, Some(seen_time)));
+                    Some(seen_time)
+                }
+                Some((_, seen_next)) => seen_next,
+            };
+            next_times[idx] = next_strictly_later;
+        }
+
+        let ms_scale = if ms_scale.is_finite() && ms_scale > 0.0 {
+            ms_scale
+        } else {
+            1.0
+        };
+
+        let converted: Vec<HitObject> = source
+            .iter()
+            .enumerate()
+            .map(|(idx, obj)| {
+                let (cur_time, is_hold) = match obj {
+                    HitObject::HitCircle(o) => (o.time, false),
+                    HitObject::Hold(o) => (o.time, true),
+                    other => return other.clone(),
+                };
+
+                if is_hold && !settings.override_existing_lns {
+                    return obj.clone();
+                }
+
+                let Some(next_time) = next_times[idx] else {
+                    return obj.clone();
+                };
+
+                let gap_ms = match settings.gap_unit {
+                    LnMeasureUnit::BeatSnap => {
+                        let Some(bl) = beat_length_before(next_time) else {
+                            return obj.clone();
+                        };
+                        bl / (settings.gap_value as f64)
+                    }
+                    LnMeasureUnit::Ms => (settings.gap_value as f64) * ms_scale,
+                };
+
+                let min_len_ms = match settings.min_len_unit {
+                    LnMeasureUnit::BeatSnap => {
+                        let Some(bl) = beat_length_at(cur_time) else {
+                            return obj.clone();
+                        };
+                        bl / (settings.min_len_value as f64)
+                    }
+                    LnMeasureUnit::Ms => (settings.min_len_value as f64) * ms_scale,
+                };
+
+                let new_end_time = next_time.saturating_sub(gap_ms.round() as i32);
+                let threshold = (min_len_ms.round() as i32).saturating_sub(MIN_LEN_LENIENCY_MS);
+
+                if new_end_time <= cur_time || (new_end_time - cur_time) < threshold {
+                    match obj {
+                        HitObject::Hold(h) => HitObject::HitCircle(ObjNoEndTime {
+                            x: h.x,
+                            y: h.y,
+                            time: h.time,
+                            typeval: (h.typeval & !128) | 1,
+                            hit_sound: h.hit_sound,
+                            remainder: h.remainder.clone(),
+                        }),
+                        other => other.clone(),
+                    }
+                } else {
+                    match obj {
+                        HitObject::HitCircle(c) => HitObject::Hold(ObjWithEndTime {
+                            x: c.x,
+                            y: c.y,
+                            time: c.time,
+                            typeval: (c.typeval & !1) | 128,
+                            hit_sound: c.hit_sound,
+                            end_time: new_end_time,
+                            remainder: c.remainder.clone(),
+                        }),
+                        HitObject::Hold(h) => HitObject::Hold(ObjWithEndTime {
+                            x: h.x,
+                            y: h.y,
+                            time: h.time,
+                            typeval: (h.typeval & !1) | 128,
+                            hit_sound: h.hit_sound,
+                            end_time: new_end_time,
+                            remainder: h.remainder.clone(),
+                        }),
+                        other => other.clone(),
+                    }
+                }
             })
             .collect();
 
@@ -1947,6 +2251,224 @@ AudioFilename: a.mp3\n\
         let reparsed = Beatmap::from_str(&map.to_osu_string(), PathBuf::from("mania2.osu")).unwrap();
         assert!(!reparsed.has_long_notes());
         assert_eq!(reparsed.hit_object_count(), 3);
+    }
+
+    #[test]
+    fn convert_to_long_notes_handles_bpm_changes_override_and_edge_cases() {
+        // Non-mania maps are untouched
+        let mut std_map = Beatmap::from_str(SAMPLE_OSU, PathBuf::from("std.osu")).unwrap();
+        let before = std_map.to_osu_string();
+        std_map.convert_to_long_notes(FullLnSettings::default(), 1.0);
+        assert_eq!(std_map.to_osu_string(), before);
+
+        // 7K mania map with BPM change, pre-red-line note, existing LN, stacked duplicate,
+        // custom hitsounds/samples, and combo bits.
+        // 600ms beat = 100 BPM (1/4 = 150ms); 300ms beat = 200 BPM (1/4 = 75ms)
+        let mania_7k = "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 7\nOverallDifficulty: 8\n\
+[TimingPoints]\n\
+1000,600,4,1,0,100,1,0\n\
+2000,300,4,1,0,100,1,0\n\
+[HitObjects]\n\
+36,192,500,5,2,0:0:0:0:hit.wav\n\
+36,192,1000,1,0,0:0:0:0:\n\
+36,192,1200,1,0,0:0:0:0:\n\
+36,192,1200,1,0,0:0:0:0:\n\
+36,192,3000,128,4,3500:0:0:0:0:ln.wav\n\
+36,192,4000,1,0,0:0:0:0:\n\
+475,192,1000,1,0,0:0:0:0:\n\
+475,192,1600,1,0,0:0:0:0:\n";
+
+        // FLN mode (override_existing_lns = true)
+        let mut fln = Beatmap::from_str(mania_7k, PathBuf::from("7k.osu")).unwrap();
+        assert!(fln.has_hit_circles());
+        fln.convert_to_long_notes(FullLnSettings::default(), 1.0);
+
+        // t=500 -> next=1000 (red line at 1000 not strictly before 1000 -> uses 600ms -> gap 150ms) => 850 (len 350 >= 148)
+        assert!(matches!(
+            &fln.hit_objects[0],
+            HitObject::Hold(h) if h.time == 500 && h.end_time == 850 && h.typeval == 132 && h.hit_sound == 2 && h.remainder == "0:0:0:0:hit.wav"
+        ));
+        // t=1000 -> next=1200 (gap 150ms) => 1050 (len 50 < 148) => stays rice
+        assert!(matches!(
+            &fln.hit_objects[1],
+            HitObject::HitCircle(c) if c.time == 1000
+        ));
+        // Both stacked notes at t=1200 -> next=3000 (red line at 2000 < 3000 -> uses 300ms -> gap 75ms) => 2925
+        assert!(matches!(
+            &fln.hit_objects[2],
+            HitObject::Hold(h) if h.time == 1200 && h.end_time == 2925
+        ));
+        assert!(matches!(
+            &fln.hit_objects[3],
+            HitObject::Hold(h) if h.time == 1200 && h.end_time == 2925
+        ));
+        // Existing LN at t=3000..3500 overridden -> next=4000 (300ms -> gap 75ms) => 3925, preserving sample
+        assert!(matches!(
+            &fln.hit_objects[4],
+            HitObject::Hold(h) if h.time == 3000 && h.end_time == 3925 && h.hit_sound == 4 && h.remainder == "0:0:0:0:ln.wav"
+        ));
+        // Last note in lane 0 stays rice
+        assert!(matches!(
+            &fln.hit_objects[5],
+            HitObject::HitCircle(c) if c.time == 4000
+        ));
+        // Lane 6 (x=475): t=1000 -> next=1600 (gap 150ms) => 1450
+        assert!(matches!(
+            &fln.hit_objects[6],
+            HitObject::Hold(h) if h.x == 475 && h.time == 1000 && h.end_time == 1450
+        ));
+        assert!(matches!(
+            &fln.hit_objects[7],
+            HitObject::HitCircle(c) if c.x == 475 && c.time == 1600
+        ));
+
+        // INV mode (override_existing_lns = false) keeps existing LN tail at 3500 untouched
+        let mut inv = Beatmap::from_str(mania_7k, PathBuf::from("7k_inv.osu")).unwrap();
+        let inv_settings = FullLnSettings {
+            override_existing_lns: false,
+            ..FullLnSettings::default()
+        };
+        inv.convert_to_long_notes(inv_settings, 1.0);
+        assert!(matches!(
+            &inv.hit_objects[4],
+            HitObject::Hold(h) if h.time == 3000 && h.end_time == 3500
+        ));
+
+        // Ms mode with DT ms_scale = 1.5 and 2ms leniency
+        let mut ms_map = Beatmap::from_str(
+            "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[HitObjects]\n\
+64,192,1000,1,0,0:0:0:0:\n\
+64,192,1297,1,0,0:0:0:0:\n",
+            PathBuf::from("ms.osu"),
+        )
+        .unwrap();
+        let ms_settings = FullLnSettings {
+            gap_value: 100,
+            gap_unit: LnMeasureUnit::Ms,
+            min_len_value: 100,
+            min_len_unit: LnMeasureUnit::Ms,
+            override_existing_lns: true,
+        };
+        // ms_scale=1.0 -> gap=100, end=1197, len=197 >= 98 -> Hold
+        ms_map.convert_to_long_notes(ms_settings, 1.0);
+        assert!(matches!(
+            &ms_map.hit_objects[0],
+            HitObject::Hold(h) if h.time == 1000 && h.end_time == 1197
+        ));
+        // ms_scale=1.5 -> gap=150, end=1148, len=148 >= threshold (150 - 2 = 148) -> Hold
+        let mut ms_dt = Beatmap::from_str(
+            "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[HitObjects]\n\
+64,192,1000,1,0,0:0:0:0:\n\
+64,192,1298,1,0,0:0:0:0:\n",
+            PathBuf::from("ms_dt.osu"),
+        )
+        .unwrap();
+        ms_dt.convert_to_long_notes(ms_settings, 1.5);
+        assert!(matches!(
+            &ms_dt.hit_objects[0],
+            HitObject::Hold(h) if h.time == 1000 && h.end_time == 1148
+        ));
+
+        // Round-trip serialization preserves converted holds
+        let reparsed = Beatmap::from_str(&fln.to_osu_string(), PathBuf::from("7k_out.osu")).unwrap();
+        assert_eq!(reparsed.hit_object_count(), fln.hit_object_count());
+        assert!(matches!(
+            &reparsed.hit_objects[4],
+            HitObject::Hold(h) if h.end_time == 3925 && h.remainder == "0:0:0:0:ln.wav"
+        ));
+    }
+
+    #[test]
+    fn convert_to_long_notes_turns_short_existing_hold_into_rice_in_fln_mode() {
+        let osu = "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[TimingPoints]\n\
+0,500,4,1,0,100,1,0\n\
+[HitObjects]\n\
+64,192,0,128,0,100:0:0:0:0:\n\
+64,192,200,1,0,0:0:0:0:\n";
+        let mut map = Beatmap::from_str(osu, PathBuf::from("short_ln.osu")).unwrap();
+        map.convert_to_long_notes(FullLnSettings::default(), 1.0);
+        // gap=125ms -> new_end=75, len=75 < 123 -> converted to rice
+        assert!(matches!(
+            &map.hit_objects[0],
+            HitObject::HitCircle(c) if c.time == 0 && c.typeval == 1
+        ));
+    }
+
+    #[test]
+    fn remove_sv_normalizes_bpm_and_preserves_metadata_changes() {
+        // Non-mania maps are untouched
+        let mut std_map = Beatmap::from_str(SAMPLE_OSU, PathBuf::from("std.osu")).unwrap();
+        assert!(!std_map.has_sv());
+        let before = std_map.to_osu_string();
+        std_map.remove_sv();
+        assert_eq!(std_map.to_osu_string(), before);
+
+        // Multi-BPM mania map: 300ms (200 BPM) dominates (0..4000 vs 4000..5000 vs 5000..6000)
+        // 600ms (100 BPM) -> normalized SV = -(300/600)*100 = -50 (2.0x)
+        // 150ms (400 BPM) -> normalized SV = -(300/150)*100 = -200 (0.5x)
+        let osu = "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[TimingPoints]\n\
+0,300,4,1,0,80,1,0\n\
+1000,-25,4,1,0,80,0,0\n\
+2000,-400,4,2,3,50,0,1\n\
+2500,-50,4,2,3,50,0,1\n\
+4000,600,4,1,0,80,1,0\n\
+5000,150,4,1,0,80,1,0\n\
+[HitObjects]\n\
+64,192,0,1,0,0:0:0:0:\n\
+64,192,6000,1,0,0:0:0:0:\n";
+        let mut map = Beatmap::from_str(osu, PathBuf::from("nsv.osu")).unwrap();
+        assert!(map.has_sv());
+        map.remove_sv();
+
+        let tps: Vec<&Tp> = map
+            .timing_points
+            .iter()
+            .filter_map(|tp| match tp {
+                TimingPoint::TimingPoint(t) => Some(t),
+                TimingPoint::Comment(_) => None,
+            })
+            .collect();
+
+        // Expect:
+        // 0: red 300ms (base -> 1.0x, no extra green line needed)
+        // 2000: green -100 (kept because sample/volume/kiai changed)
+        // 4000: red 600ms + green -50
+        // 5000: red 150ms + green -200
+        assert_eq!(tps.len(), 6);
+        assert!(tps[0].uninherited && tps[0].time == 0 && (tps[0].beat_length - 300.0).abs() < 1e-6);
+        assert!(
+            !tps[1].uninherited
+                && tps[1].time == 2000
+                && (tps[1].beat_length + 100.0).abs() < 1e-6
+                && tps[1].sample_set == 2
+                && tps[1].sample_index == 3
+                && tps[1].volume == 50
+                && tps[1].effects == 1
+        );
+        assert!(tps[2].uninherited && tps[2].time == 4000 && (tps[2].beat_length - 600.0).abs() < 1e-6);
+        assert!(!tps[3].uninherited && tps[3].time == 4000 && (tps[3].beat_length + 50.0).abs() < 1e-6);
+        assert!(tps[4].uninherited && tps[4].time == 5000 && (tps[4].beat_length - 150.0).abs() < 1e-6);
+        assert!(!tps[5].uninherited && tps[5].time == 5000 && (tps[5].beat_length + 200.0).abs() < 1e-6);
+
+        // Single-BPM map with no SV reports has_sv() == false
+        let plain = "[General]\nAudioFilename: a.mp3\nMode: 3\n\
+[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\n\
+[TimingPoints]\n\
+0,500,4,1,0,80,1,0\n\
+2000,500,4,1,0,80,1,0\n\
+[HitObjects]\n\
+64,192,0,1,0,0:0:0:0:\n";
+        let plain_map = Beatmap::from_str(plain, PathBuf::from("plain.osu")).unwrap();
+        assert!(!plain_map.has_sv());
     }
 
     #[test]
