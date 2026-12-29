@@ -489,8 +489,8 @@ fn select_update_from_release(
         InstallMode::Portable => release
             .assets
             .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("osu-trainer.exe"))
-            .ok_or_else(|| "Missing osu-trainer.exe asset in release".to_string())?,
+            .find(|a| a.name.eq_ignore_ascii_case("osu-trainer-rs.exe"))
+            .ok_or_else(|| "Missing osu-trainer-rs.exe asset in release".to_string())?,
     };
 
     Ok(Some(FoundUpdate {
@@ -538,8 +538,8 @@ mod tests {
             tag_name: "v1.8.2".to_string(),
             assets: vec![
                 GitHubReleaseAsset {
-                    name: "osu-trainer.exe".to_string(),
-                    browser_download_url: "https://example.com/osu-trainer.exe".to_string(),
+                    name: "osu-trainer-rs.exe".to_string(),
+                    browser_download_url: "https://example.com/osu-trainer-rs.exe".to_string(),
                     digest: Some(format!("sha256:{}", "b".repeat(64))),
                 },
                 GitHubReleaseAsset {
@@ -561,7 +561,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(portable.version, "1.8.2");
-        assert_eq!(portable.url, "https://example.com/osu-trainer.exe");
+        assert_eq!(portable.url, "https://example.com/osu-trainer-rs.exe");
         assert_eq!(portable.expected_sha256, Some("b".repeat(64)));
 
         assert!(
