@@ -8,7 +8,6 @@ Fast, single-binary Rust rewrite of [FunOrange/osu-trainer](https://github.com/F
 
 - **Remove LNs** - Change all Long Notes in a Mania map to normal Notes.
 - **Full LN** - Convert notes in a Mania map into Long Notes, overriding existing LNs to match the configured release gap and minimum LN length.
-- **Full LN** - Same as FLN, but leaves existing Long Notes untouched.
 
 ## Build
 
